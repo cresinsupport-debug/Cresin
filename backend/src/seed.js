@@ -1,4 +1,4 @@
-require("dotenv").config();
+require("./env");
 const bcrypt = require("bcryptjs");
 const { db, id } = require("./db");
 

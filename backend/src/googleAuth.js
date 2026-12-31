@@ -2,10 +2,28 @@ const crypto = require("crypto");
 const jwt = require("jsonwebtoken");
 const { db, id, mapUser, mapArtist } = require("./db");
 
-function getGoogleConfig() {
+function inferRequestOrigin(req) {
+  if (!req) return "";
+  const proto = String(req.headers?.["x-forwarded-proto"] || req.protocol || "https").split(",")[0].trim();
+  const host = String(req.headers?.["x-forwarded-host"] || req.headers?.host || "").split(",")[0].trim();
+  return host ? `${proto}://${host}` : "";
+}
+
+function getGoogleConfig(req = null) {
   const clientId = (process.env.GOOGLE_CLIENT_ID || "").trim();
   const clientSecret = (process.env.GOOGLE_CLIENT_SECRET || "").trim();
-  const backendUrl = (process.env.BACKEND_URL || `http://localhost:${process.env.PORT || 4000}`).replace(/\/$/, "");
+  const inferredOrigin = inferRequestOrigin(req);
+  const vercelUrl = process.env.VERCEL_PROJECT_PRODUCTION_URL
+    ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
+    : process.env.VERCEL_URL
+    ? `https://${process.env.VERCEL_URL}`
+    : "";
+  const backendUrl = (
+    process.env.BACKEND_URL ||
+    inferredOrigin ||
+    vercelUrl ||
+    `http://localhost:${process.env.PORT || 4000}`
+  ).replace(/\/$/, "");
   const callbackUrl = (process.env.GOOGLE_CALLBACK_URL || `${backendUrl}/api/auth/google/callback`).trim();
   return {
     clientId,
@@ -16,8 +34,8 @@ function getGoogleConfig() {
   };
 }
 
-function createGoogleAuthUrl(jwtSecret) {
-  const cfg = getGoogleConfig();
+function createGoogleAuthUrl(jwtSecret, req = null) {
+  const cfg = getGoogleConfig(req);
   if (!cfg.enabled) {
     const err = new Error("Google login is not configured. Add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in backend/.env");
     err.statusCode = 503;
@@ -38,8 +56,8 @@ function createGoogleAuthUrl(jwtSecret) {
   return `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
 }
 
-async function exchangeGoogleCodeForProfile(code) {
-  const cfg = getGoogleConfig();
+async function exchangeGoogleCodeForProfile(code, req = null) {
+  const cfg = getGoogleConfig(req);
   if (!cfg.enabled) {
     const err = new Error("Google login is not configured");
     err.statusCode = 503;

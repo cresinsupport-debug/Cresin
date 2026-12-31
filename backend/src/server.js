@@ -1,13 +1,15 @@
-require("dotenv").config();
+require("./env");
 const express = require("express");
 const cors = require("cors");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const crypto = require("crypto");
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 const multer = require("multer");
 const Razorpay = require("razorpay");
+const { seed } = require("./seed");
 const {
   db,
   id,
@@ -45,15 +47,35 @@ app.set("trust proxy", 1);
 
 const PORT = Number(process.env.PORT || 4000);
 const JWT_SECRET = process.env.JWT_SECRET || "dev-only-change-me";
-const CLIENT_URL = (process.env.CLIENT_URL || "http://localhost:5173").replace(/\/$/, "");
 
-app.use(cors({ origin: CLIENT_URL, credentials: true }));
+function resolveClientUrl(req) {
+  if (process.env.CLIENT_URL) return process.env.CLIENT_URL.replace(/\/$/, "");
+  if (process.env.VERCEL_PROJECT_PRODUCTION_URL) {
+    return `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`;
+  }
+  if (req) {
+    const proto = String(req.headers["x-forwarded-proto"] || req.protocol || "https").split(",")[0].trim();
+    const host = String(req.headers["x-forwarded-host"] || req.headers.host || "").split(",")[0].trim();
+    if (host) return `${proto}://${host}`;
+  }
+  return "http://localhost:5173";
+}
+
+app.use(
+  cors({
+    origin: process.env.CLIENT_URL ? process.env.CLIENT_URL.replace(/\/$/, "") : true,
+    credentials: true,
+  })
+);
 app.use("/api/payments/razorpay/webhook", express.raw({ type: "application/json" }));
 app.use(express.json({ limit: "2mb" }));
 
-const uploadDir = path.join(__dirname, "..", "uploads");
+const uploadDir = process.env.VERCEL
+  ? path.join(os.tmpdir(), "cresin-uploads")
+  : path.join(__dirname, "..", "uploads");
 fs.mkdirSync(uploadDir, { recursive: true });
 app.use("/uploads", express.static(uploadDir));
+app.use("/api/uploads", express.static(uploadDir));
 
 const upload = multer({
   storage: multer.diskStorage({
@@ -171,6 +193,26 @@ function canAccessOrder(req, orderRow) {
 
 const authLimiter = createAuthRateLimiter();
 
+let vercelSeedPromise = null;
+async function ensureVercelSeeded() {
+  if (!process.env.VERCEL) return;
+  const count = db.prepare("SELECT COUNT(*) AS c FROM users").get().c;
+  if (count > 0) return;
+  if (!vercelSeedPromise) {
+    vercelSeedPromise = seed().finally(() => {
+      vercelSeedPromise = null;
+    });
+  }
+  await vercelSeedPromise;
+}
+
+app.use(
+  wrap(async (_req, _res, next) => {
+    await ensureVercelSeeded();
+    next();
+  })
+);
+
 app.get("/api/health", (_req, res) => res.json({ ok: true, service: "resin-artist-platform" }));
 app.get("/api/pricing-rules", (_req, res) =>
   res.json({
@@ -183,8 +225,8 @@ app.get("/api/pricing-rules", (_req, res) =>
 );
 
 // ---------- Auth ----------
-app.get("/api/auth/providers", (_req, res) => {
-  const cfg = getGoogleConfig();
+app.get("/api/auth/providers", (req, res) => {
+  const cfg = getGoogleConfig(req);
   res.json({
     googleEnabled: cfg.enabled,
     googleIdTokenEnabled: cfg.idTokenEnabled,
@@ -262,15 +304,16 @@ app.post(
 );
 
 app.get("/api/auth/google", authLimiter, (req, res) => {
+  const clientUrl = resolveClientUrl(req);
   try {
-    const url = createGoogleAuthUrl(JWT_SECRET);
+    const url = createGoogleAuthUrl(JWT_SECRET, req);
     if (req.query.mode === "json") return res.json({ url });
     return res.redirect(url);
   } catch (err) {
     if (req.query.mode === "json" || (req.headers.accept || "").includes("application/json")) {
       return res.status(err.statusCode || 503).json({ error: err.message });
     }
-    return res.redirect(`${CLIENT_URL}/?auth_error=${encodeURIComponent(err.message)}`);
+    return res.redirect(`${clientUrl}/?auth_error=${encodeURIComponent(err.message)}`);
   }
 });
 
@@ -278,27 +321,28 @@ app.get(
   "/api/auth/google/callback",
   authLimiter,
   wrap(async (req, res) => {
+    const clientUrl = resolveClientUrl(req);
     if (req.query.error) {
-      return res.redirect(`${CLIENT_URL}/?auth_error=${encodeURIComponent("Google sign-in was cancelled or denied.")}`);
+      return res.redirect(`${clientUrl}/?auth_error=${encodeURIComponent("Google sign-in was cancelled or denied.")}`);
     }
     const state = String(req.query.state || "");
     const code = String(req.query.code || "");
     if (!state || !code) {
-      return res.redirect(`${CLIENT_URL}/?auth_error=${encodeURIComponent("Missing Google OAuth callback parameters.")}`);
+      return res.redirect(`${clientUrl}/?auth_error=${encodeURIComponent("Missing Google OAuth callback parameters.")}`);
     }
     try {
       const statePayload = jwt.verify(state, JWT_SECRET, { algorithms: ["HS256"] });
       if (statePayload.type !== "google_oauth_state") throw new Error("Invalid OAuth state");
-      const profile = await exchangeGoogleCodeForProfile(code);
+      const profile = await exchangeGoogleCodeForProfile(code, req);
       const outcome = resolveGoogleProfile(profile, JWT_SECRET);
       const exchangeCode = storeOauthExchangeCode(
         outcome.needsRoleSelection
           ? { type: "ROLE_REQUIRED", pendingToken: outcome.pendingToken, profile: outcome.profile }
           : { type: "LOGIN", userId: outcome.user.id }
       );
-      return res.redirect(`${CLIENT_URL}/?google_code=${encodeURIComponent(exchangeCode)}`);
+      return res.redirect(`${clientUrl}/?google_code=${encodeURIComponent(exchangeCode)}`);
     } catch (err) {
-      return res.redirect(`${CLIENT_URL}/?auth_error=${encodeURIComponent(err.message || "Google sign-in failed")}`);
+      return res.redirect(`${clientUrl}/?auth_error=${encodeURIComponent(err.message || "Google sign-in failed")}`);
     }
   })
 );

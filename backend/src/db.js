@@ -1,9 +1,13 @@
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 const crypto = require("crypto");
 const { DatabaseSync } = require("node:sqlite");
 
-const dbPath = process.env.DATABASE_PATH || path.join(__dirname, "..", "database", "app.db");
+const defaultDbPath = process.env.VERCEL
+  ? path.join(os.tmpdir(), "cresin.db")
+  : path.join(__dirname, "..", "database", "app.db");
+const dbPath = process.env.DATABASE_PATH || defaultDbPath;
 fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 const db = new DatabaseSync(dbPath);
 
